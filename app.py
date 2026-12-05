@@ -290,7 +290,7 @@ DEFAULT_CONFIG = {
 
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "IP#19e362")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "5287"))
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 JWT_SECRET = secrets.token_hex(32)
 JWT_ALGORITHM = "HS256"
 JWT_EXP_HOURS = 24
@@ -452,29 +452,37 @@ class PacketCounter:
         import threading
         
         def _listen_iface(iface):
-            sock = None
-            try:
-                sock = socketlib.socket(socketlib.AF_PACKET, socketlib.SOCK_RAW, socketlib.htons(self.ETHERTYPE_IP))
-                sock.bind((iface, self.ETHERTYPE_IP))
-                sock.settimeout(1.0)
-                log.info(f"[AF_PACKET] 监听接口 {iface}")
-                while self.running:
-                    try:
-                        data = sock.recv(2048)
-                        self._parse_packet(data, iface)
-                    except socketlib.timeout:
-                        continue
-                    except Exception as e:
-                        if self.running:
-                            log.debug(f"[AF_PACKET] {iface}: {e}")
-            except Exception as e:
-                log.warning(f"[AF_PACKET] 启动 {iface} 失败: {e}")
-            finally:
-                if sock:
-                    try:
-                        sock.close()
-                    except:
-                        pass
+            # bind 失败时重试而非直接放弃：宿主机重启后 Docker 网桥可能晚于
+            # DPM 启动才创建（如 br-f157957f60e3 No such device），一次性失败
+            # 会导致该网桥上的容器永久无法通过 AF_PACKET 唤醒。每 10s 重试直到成功或退出。
+            while self.running:
+                sock = None
+                try:
+                    sock = socketlib.socket(socketlib.AF_PACKET, socketlib.SOCK_RAW, socketlib.htons(self.ETHERTYPE_IP))
+                    sock.bind((iface, self.ETHERTYPE_IP))
+                    sock.settimeout(1.0)
+                    log.info(f"[AF_PACKET] 监听接口 {iface}")
+                    while self.running:
+                        try:
+                            data = sock.recv(2048)
+                            self._parse_packet(data, iface)
+                        except socketlib.timeout:
+                            continue
+                        except Exception as e:
+                            if self.running:
+                                log.debug(f"[AF_PACKET] {iface}: {e}")
+                    break  # running=False 时正常退出
+                except Exception as e:
+                    if not self.running:
+                        break
+                    log.warning(f"[AF_PACKET] 启动 {iface} 失败: {e}，10s 后重试")
+                    time.sleep(10)
+                finally:
+                    if sock:
+                        try:
+                            sock.close()
+                        except:
+                            pass
         
         threads = []
         for iface in self.interfaces:
@@ -1126,11 +1134,21 @@ class ContainerMonitor:
 
     def _save_state(self):
         try:
-            state = {}
+            # 保留已有 _meta（如 last_boot 重启标记），避免每次保存被覆盖
+            meta = {}
+            try:
+                if os.path.exists(STATE_PATH):
+                    with open(STATE_PATH, "r") as f:
+                        prev = json.load(f)
+                    if isinstance(prev, dict) and isinstance(prev.get("_meta"), dict):
+                        meta = prev["_meta"]
+            except Exception:
+                pass
+            state = {"_meta": meta}
             for name, s in self.container_states.items():
                 state[name] = {
                     "is_paused_by_us": s.get("is_paused_by_us", False),
-                    "restored_from_reboot": False,
+                    "restored_from_reboot": s.get("restored_from_reboot", False),
                 }
             state_dir = os.path.dirname(STATE_PATH)
             if state_dir:
@@ -1249,6 +1267,96 @@ class ContainerMonitor:
                 self._save_state()
 
 monitor = ContainerMonitor()
+
+def _get_boot_time():
+    """宿主机启动时间戳（秒）。优先 /proc/uptime，回退到 /proc/1/stat mtime。"""
+    try:
+        with open("/proc/uptime", "r") as f:
+            uptime = float(f.read().split()[0])
+        return time.time() - uptime
+    except Exception:
+        try:
+            return os.path.getmtime("/proc/1/stat")
+        except Exception:
+            return None
+
+def restore_after_reboot():
+    """宿主机重启后恢复 DPM 托管的休眠容器为运行态。
+
+    判定方式：state.json 的 _meta.last_boot 记录上次记录到的宿主机 boot 时间。
+    - 无 last_boot（首次运行/升级）：只记录当前 boot，不恢复，避免误拉起用户主动停掉的容器
+    - last_boot 与当前 boot 相同：DPM 自身重启，不是宿主机重启，跳过恢复
+    - last_boot 与当前 boot 不同：宿主机重启过，把 is_paused_by_us=true 的托管容器
+      exited -> start / paused -> unpause，恢复失败则重挂 iptables DROP 规则兜底
+      （重启会清空 iptables，DROP 规则是"最可靠"的按需唤醒通道）。
+    """
+    boot = _get_boot_time()
+    if boot is None:
+        log.warning("[reboot] 无法获取宿主机 boot 时间，跳过开机恢复")
+        return
+
+    saved = monitor._load_state()
+    meta = saved.get("_meta", {}) if isinstance(saved, dict) else {}
+    last_boot = meta.get("last_boot")
+
+    if last_boot is None:
+        log.info(f"[reboot] 首次运行，记录 last_boot={boot:.0f}，跳过恢复")
+        meta["last_boot"] = boot
+        saved["_meta"] = meta
+        try:
+            with open(STATE_PATH, "w") as f:
+                json.dump(saved, f)
+        except Exception as e:
+            log.warning(f"[reboot] 保存 last_boot 失败: {e}")
+        return
+
+    if abs(last_boot - boot) < 60:
+        log.info(f"[reboot] 未检测到宿主机重启 (last_boot={last_boot:.0f}≈boot={boot:.0f})，跳过恢复")
+        return
+
+    log.info(f"[reboot] 检测到宿主机重启 (last_boot={last_boot:.0f} -> boot={boot:.0f})，恢复托管容器")
+    restored = 0
+    failed = []
+    for name, state in monitor.container_states.items():
+        if not state.get("is_paused_by_us", False):
+            continue
+        c = get_container(name)
+        if not c:
+            failed.append(name)
+            continue
+        if c.status == "exited":
+            if start_container(name):
+                log.info(f"[reboot] [{name}] 已从停机恢复 (start)")
+                restored += 1
+            else:
+                log.warning(f"[reboot] [{name}] 启动失败，重挂 iptables DROP 唤醒规则")
+                _add_iptables_drop_rules(name)
+                failed.append(name)
+        elif c.status == "paused":
+            if unpause_container(name):
+                log.info(f"[reboot] [{name}] 已从暂停恢复 (unpause)")
+                restored += 1
+            else:
+                log.warning(f"[reboot] [{name}] 唤醒失败，重挂 iptables DROP 唤醒规则")
+                _add_iptables_drop_rules(name)
+                failed.append(name)
+        else:
+            log.info(f"[reboot] [{name}] 已是 {c.status}，无需恢复")
+        state["is_paused_by_us"] = False
+        state["idle_seconds"] = 0
+        state["restored_from_reboot"] = True
+
+    # 更新 last_boot 并落盘
+    meta["last_boot"] = boot
+    saved["_meta"] = meta
+    try:
+        with open(STATE_PATH, "w") as f:
+            json.dump(saved, f)
+    except Exception as e:
+        log.warning(f"[reboot] 保存状态失败: {e}")
+    monitor._save_state()
+    log.info(f"[reboot] 恢复完成：{restored} 个容器恢复运行" +
+             (f"，失败/未处理: {failed}" if failed else ""))
 
 def monitor_loop():
     while monitor.running:
@@ -1415,6 +1523,8 @@ def index():
 # ========== 启动 ==========
 
 monitor.update_config(MONITORED_CONTAINERS)
+# 宿主机重启后恢复 DPM 托管的休眠容器（stop -> start / pause -> unpause）
+restore_after_reboot()
 init_packet_counter()
 
 # 启动事件处理线程（立即唤醒）

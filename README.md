@@ -215,6 +215,11 @@ environment:
 
 ## 📜 更新日志
 
+### v1.5.3（2026-12-05）
+- **新增**：**宿主机重启自动恢复**——DPM 启动时对比 state.json `_meta.last_boot` 与当前宿主机 boot 时间；检测到宿主机重启后，自动把全部托管休眠容器 `start`/`unpause` 拉回运行态，恢复失败则重挂 iptables DROP 唤醒规则兜底。彻底解决"宿主机重启后休眠容器无人访问就永远停着"的问题（此前 `restored_from_reboot` 字段从不读取，容器只能等流量唤醒）
+- **修复**：`_save_state` 不再每次保存时把 `restored_from_reboot` 重置为 `False`，并保留 `_meta` 元数据
+- **修复**：AF_PACKET 接口监听 bind 失败（如宿主机重启后 Docker 网桥尚未创建）每 10 秒自动重试，避免该网桥上的容器永久无法通过流量唤醒
+
 ### v1.5.2（2026-08-15）
 - **新增**：**桥接级接口隔离**——AF_PACKET 原始套接字嗅探不再监听所有 `br-*` 网桥并按端口匹配，而是通过 `get_container_bridge()` 精确绑定到每个被监控容器所属的专用 `br-*` 网桥。彻底消除跨容器误唤醒（例如 headscale 在 `docker0` 上占用 8080 端口，会被误判为 dpanel/searxng 的流量而反复自动唤醒）
 - **部署**：compose 的 `image` 行切回官方镜像 `ghcr.io/jiushizhu2024/docker-pause-manager:latest`
@@ -487,6 +492,11 @@ environment:
 
 ## 📜 更新日誌
 
+### v1.5.3（2026-12-05）
+- **新增**：**宿主机重開機自動復原**——DPM 啟動時比對 state.json `_meta.last_boot` 與目前宿主机 boot 時間；偵測到宿主机重開機後，自動把全部受管休眠容器 `start`/`unpause` 拉回運行態，復原失敗則重掛 iptables DROP 喚醒規則兜底。徹底解決「宿主机重開機後休眠容器無人訪問就永遠停著」的問題（此前 `restored_from_reboot` 欄位從不讀取，容器只能等流量喚醒）
+- **修復**：`_save_state` 不再每次儲存時把 `restored_from_reboot` 重設為 `False`，並保留 `_meta` 中繼資料
+- **修復**：AF_PACKET 介面監聽 bind 失敗（如宿主机重開機後 Docker 網橋尚未建立）每 10 秒自動重試，避免該網橋上的容器永久無法透過流量喚醒
+
 ### v1.5.2（2026-08-15）
 - **新增**：**橋接級介面隔離**——AF_PACKET 原始套接字嗅探不再監聽所有 `br-*` 網橋並按埠比對，而是透過 `get_container_bridge()` 精確綁定到每個受監控容器所屬的專用 `br-*` 網橋。徹底消除跨容器誤喚醒（例如 headscale 在 `docker0` 上佔用 8080 埠，會被誤判為 dpanel/searxng 的流量而反覆自動喚醒）
 - **部署**：compose 的 `image` 行切回官方映像 `ghcr.io/jiushizhu2024/docker-pause-manager:latest`
@@ -758,6 +768,11 @@ Each container can be independently configured with a different sleep mode.
 - **Batch Delete**: Select multiple containers via checkboxes, one-click delete
 
 ## 📜 Changelog
+
+### v1.5.3 (2026-12-05)
+- **Add**: **Automatic recovery after host reboot** — on startup DPM compares `_meta.last_boot` in state.json with the host's current boot time; if a reboot is detected, all managed sleeping containers are automatically brought back to running state (`start`/`unpause`), with iptables DROP wake-up rules reinstalled as a fallback on failure. Fixes "sleeping containers stay down forever after a host reboot with no traffic" (previously `restored_from_reboot` was never read — containers could only be woken by incoming traffic)
+- **Fix**: `_save_state` no longer resets `restored_from_reboot` to `False` on every save, and preserves the `_meta` section
+- **Fix**: AF_PACKET interface bind failures (e.g. Docker bridges not yet created right after a host reboot) are retried every 10 s instead of giving up, so containers on that bridge can still be woken by traffic
 
 ### v1.5.2 (2026-08-15)
 - **Add**: **Bridge-level interface isolation** — AF_PACKET raw-socket sniffing no longer listens on every `br-*` bridge and matches by port. It now binds precisely (via `get_container_bridge()`) to the dedicated `br-*` bridge network of each monitored container, eliminating cross-container false wake-ups (e.g. headscale on `docker0` holding port 8080 was misattributed to dpanel/searxng and repeatedly woke them up on its own)
