@@ -215,6 +215,10 @@ environment:
 
 ## 📜 更新日志
 
+### v1.5.4（2026-12-08）
+- **修复**：**宿主机重启后恢复失败的竞态重试**——重启后 dockerd 需要数秒~数十秒 restore 容器，期间 Docker API 调用失败被无提示地忽略（`get_container` 返回 None），导致恢复一次失败即放弃、休眠容器无人访问就永远停着。现对恢复失败的容器**分轮重试**（10s/20s/30s/60s，总窗口约 2 分钟，覆盖 dockerd 初始化），全部成功后落盘；最终仍失败才重挂 iptables DROP 规则兜底
+- **修复**：`start_container` 获取容器信息失败时记录真实错误日志，不再无提示地返回 False（2026-12-08 实测 PVE 重启后 7/9 容器恢复失败且无任何错误可查）
+
 ### v1.5.3（2026-12-05）
 - **新增**：**宿主机重启自动恢复**——DPM 启动时对比 state.json `_meta.last_boot` 与当前宿主机 boot 时间；检测到宿主机重启后，自动把全部托管休眠容器 `start`/`unpause` 拉回运行态，恢复失败则重挂 iptables DROP 唤醒规则兜底。彻底解决"宿主机重启后休眠容器无人访问就永远停着"的问题（此前 `restored_from_reboot` 字段从不读取，容器只能等流量唤醒）
 - **修复**：`_save_state` 不再每次保存时把 `restored_from_reboot` 重置为 `False`，并保留 `_meta` 元数据
@@ -492,6 +496,10 @@ environment:
 
 ## 📜 更新日誌
 
+### v1.5.4（2026-12-08）
+- **修復**：**宿主机重開機後復原失敗的競態重試**——重開機後 dockerd 需要數秒~數十秒 restore 容器，期間 Docker API 呼叫失敗被無提示地忽略（`get_container` 回傳 None），導致復原一次失敗即放棄、休眠容器無人訪問就永遠停著。現對復原失敗的容器**分輪重試**（10s/20s/30s/60s，總窗口約 2 分鐘，覆蓋 dockerd 初始化），全部成功後落盤；最終仍失敗才重掛 iptables DROP 規則兜底
+- **修復**：`start_container` 取得容器資訊失敗時記錄真實錯誤日誌，不再無提示地回傳 False（2026-12-08 實測 PVE 重開機後 7/9 容器復原失敗且無任何錯誤可查）
+
 ### v1.5.3（2026-12-05）
 - **新增**：**宿主机重開機自動復原**——DPM 啟動時比對 state.json `_meta.last_boot` 與目前宿主机 boot 時間；偵測到宿主机重開機後，自動把全部受管休眠容器 `start`/`unpause` 拉回運行態，復原失敗則重掛 iptables DROP 喚醒規則兜底。徹底解決「宿主机重開機後休眠容器無人訪問就永遠停著」的問題（此前 `restored_from_reboot` 欄位從不讀取，容器只能等流量喚醒）
 - **修復**：`_save_state` 不再每次儲存時把 `restored_from_reboot` 重設為 `False`，並保留 `_meta` 中繼資料
@@ -768,6 +776,10 @@ Each container can be independently configured with a different sleep mode.
 - **Batch Delete**: Select multiple containers via checkboxes, one-click delete
 
 ## 📜 Changelog
+
+### v1.5.4 (2026-12-08)
+- **Fix**: **Retry for failed recovery after host reboot** — right after a reboot dockerd needs seconds to tens of seconds to restore containers; Docker API calls failing during that window were silently swallowed (`get_container` returned None), so recovery gave up after one attempt and sleeping containers stayed down forever without traffic. Failed containers are now **retried in rounds** (10 s / 20 s / 30 s / 60 s, ~2 min total window covering dockerd init) and only containers still failing after that get the iptables DROP fallback rules
+- **Fix**: `start_container` now logs the real error when it cannot fetch container info instead of silently returning False (2026-12-08: 7 of 9 containers failed recovery after a PVE reboot with no error trace to investigate)
 
 ### v1.5.3 (2026-12-05)
 - **Add**: **Automatic recovery after host reboot** — on startup DPM compares `_meta.last_boot` in state.json with the host's current boot time; if a reboot is detected, all managed sleeping containers are automatically brought back to running state (`start`/`unpause`), with iptables DROP wake-up rules reinstalled as a fallback on failure. Fixes "sleeping containers stay down forever after a host reboot with no traffic" (previously `restored_from_reboot` was never read — containers could only be woken by incoming traffic)

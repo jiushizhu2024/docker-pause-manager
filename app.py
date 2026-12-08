@@ -215,6 +215,8 @@ def start_container(container_name):
     """启动容器并移除 iptables DROP 规则"""
     container = get_container(container_name)
     if not container:
+        # 宿主机重启后 dockerd 需要时间 restore 容器，期间 API 可能失败/404
+        log.error(f"[{container_name}] 获取容器信息失败（Docker daemon 未就绪或容器不存在）")
         return False
     try:
         if container.status == "exited":
@@ -290,7 +292,7 @@ DEFAULT_CONFIG = {
 
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "IP#19e362")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "5287"))
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 JWT_SECRET = secrets.token_hex(32)
 JWT_ALGORITHM = "HS256"
 JWT_EXP_HOURS = 24
@@ -1329,22 +1331,60 @@ def restore_after_reboot():
                 log.info(f"[reboot] [{name}] 已从停机恢复 (start)")
                 restored += 1
             else:
-                log.warning(f"[reboot] [{name}] 启动失败，重挂 iptables DROP 唤醒规则")
-                _add_iptables_drop_rules(name)
+                log.warning(f"[reboot] [{name}] 启动失败，稍后重试")
                 failed.append(name)
         elif c.status == "paused":
             if unpause_container(name):
                 log.info(f"[reboot] [{name}] 已从暂停恢复 (unpause)")
                 restored += 1
             else:
-                log.warning(f"[reboot] [{name}] 唤醒失败，重挂 iptables DROP 唤醒规则")
-                _add_iptables_drop_rules(name)
+                log.warning(f"[reboot] [{name}] 唤醒失败，稍后重试")
                 failed.append(name)
         else:
             log.info(f"[reboot] [{name}] 已是 {c.status}，无需恢复")
         state["is_paused_by_us"] = False
         state["idle_seconds"] = 0
         state["restored_from_reboot"] = True
+
+    # 分轮重试：宿主机重启后 dockerd 需要数秒~数十秒 restore 容器，
+    # 期间 Docker API 可能失败/404，一次尝试失败不代表容器有问题（2026-12-08 实测
+    # 重启后 7/9 容器 start 失败、40 分钟后 dockerd 稳定才全部拉起）。
+    retry_delays = [10, 20, 30, 60]  # 总等待 ~2 分钟
+    for delay in retry_delays:
+        if not failed:
+            break
+        log.info(f"[reboot] {len(failed)} 个容器恢复失败，{delay}s 后重试: {failed}")
+        time.sleep(delay)
+        pending, failed = failed, []
+        for name in pending:
+            state = monitor.container_states.get(name)
+            c = get_container(name)
+            if not c:
+                failed.append(name)
+                continue
+            if c.status == "exited":
+                if start_container(name):
+                    log.info(f"[reboot] [{name}] 重试恢复成功 (start)")
+                    restored += 1
+                else:
+                    failed.append(name)
+            elif c.status == "paused":
+                if unpause_container(name):
+                    log.info(f"[reboot] [{name}] 重试恢复成功 (unpause)")
+                    restored += 1
+                else:
+                    failed.append(name)
+            else:
+                log.info(f"[reboot] [{name}] 重试时已是 {c.status}，无需恢复")
+            if state:
+                state["is_paused_by_us"] = False
+                state["idle_seconds"] = 0
+                state["restored_from_reboot"] = True
+
+    # 最终仍失败的：重挂 iptables DROP 规则，保证至少流量可唤醒
+    for name in failed:
+        log.warning(f"[reboot] [{name}] 重试后仍失败，重挂 iptables DROP 唤醒规则")
+        _add_iptables_drop_rules(name)
 
     # 更新 last_boot 并落盘
     meta["last_boot"] = boot
